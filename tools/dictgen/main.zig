@@ -34,12 +34,12 @@ pub fn main(init: std.process.Init) !void {
     const allowed_csv = try cwd.readFileAlloc(io, allowed_path, arena, .unlimited);
     const varcon_txt = try cwd.readFileAlloc(io, varcon_path, arena, .unlimited);
 
-    // 1. Parse words.csv and build dict.bin (with 64 KB L1 blocked Bloom filter)
+    // 1. Parse words.csv and build dict.bin (with 256 KB blocked Bloom filter)
     var word_entries: std.ArrayList(Entry) = .empty;
     var word_key_set: std.StringHashMap(void) = .init(arena);
     try parseWordsCsv(arena, words_csv, &word_entries, &word_key_set);
 
-    const dict_blob = try buildTableBlob(arena, word_entries.items, 8192);
+    const dict_blob = try buildTableBlob(arena, word_entries.items, 32768);
     try cwd.writeFile(io, .{ .sub_path = out_dict_path, .data = dict_blob });
 
     // 2. Parse allowed.csv + varcon.txt and build vars.bin
@@ -277,9 +277,10 @@ fn buildTableBlob(alloc: std.mem.Allocator, entries: []const Entry, bloom_words:
     }
     const num_groups = capacity / format.group_width;
 
-    const bloom = try alloc.alloc(u64, bloom_words);
+    const effective_bloom_words = @max(bloom_words, 1);
+    const bloom = try alloc.alloc(u64, effective_bloom_words);
     @memset(bloom, 0);
-    const bloom_mask = if (bloom_words > 0) bloom_words - 1 else 0;
+    const bloom_mask = effective_bloom_words - 1;
 
     const ctrl = try alloc.alloc(u8, capacity);
     @memset(ctrl, format.empty_ctrl);
@@ -304,9 +305,7 @@ fn buildTableBlob(alloc: std.mem.Allocator, entries: []const Entry, bloom_words:
         if (e.key.len > max_len) max_len = @intCast(e.key.len);
 
         const h = format.hashWord(e.key);
-        if (bloom_words > 0) {
-            bloom[format.bloomBucket(h, bloom_mask)] |= format.bloomMask(h);
-        }
+        bloom[format.bloomBucket(h, bloom_mask)] |= format.bloomMask(h);
 
         const tag = format.h2Tag(h);
         var group = format.h1Group(h, num_groups);
@@ -348,7 +347,7 @@ fn buildTableBlob(alloc: std.mem.Allocator, entries: []const Entry, bloom_words:
 
     const header_size = @sizeOf(format.TableHeader); // 48 (16-byte aligned)
     const bloom_offset = header_size;
-    const bloom_bytes_len = bloom_words * @sizeOf(u64);
+    const bloom_bytes_len = effective_bloom_words * @sizeOf(u64);
     const ctrl_offset = std.mem.alignForward(usize, bloom_offset + bloom_bytes_len, 16);
     const slots_offset = ctrl_offset + capacity; // multiple of 16
     const slots_bytes_len = capacity * @sizeOf(format.Slot);
@@ -362,7 +361,7 @@ fn buildTableBlob(alloc: std.mem.Allocator, entries: []const Entry, bloom_words:
         .max_key_len = max_len,
         .num_entries = @intCast(entries.len),
         .capacity = @intCast(capacity),
-        .bloom_words = @intCast(bloom_words),
+        .bloom_words = @intCast(effective_bloom_words),
         .bloom_offset = @intCast(bloom_offset),
         .ctrl_offset = @intCast(ctrl_offset),
         .slots_offset = @intCast(slots_offset),
@@ -373,9 +372,7 @@ fn buildTableBlob(alloc: std.mem.Allocator, entries: []const Entry, bloom_words:
     const blob = try alloc.alloc(u8, total_len);
     @memset(blob, 0);
     @memcpy(blob[0..header_size], std.mem.asBytes(&header));
-    if (bloom_bytes_len > 0) {
-        @memcpy(blob[bloom_offset..][0..bloom_bytes_len], std.mem.sliceAsBytes(bloom));
-    }
+    @memcpy(blob[bloom_offset..][0..bloom_bytes_len], std.mem.sliceAsBytes(bloom));
     @memcpy(blob[ctrl_offset..][0..capacity], ctrl);
     @memcpy(blob[slots_offset..][0..slots_bytes_len], std.mem.sliceAsBytes(slots));
     @memcpy(blob[pool_offset..][0..pool.items.len], pool.items);

@@ -16,8 +16,8 @@ compare_stdin() {
     local extra_args=("$@")
 
     local typos_out zypos_out typos_rc=0 zypos_rc=0
-    typos_out="$(printf '%s' "${input}" | typos ${extra_args[@]+"${extra_args[@]}"} --format json - 2>/dev/null)" || typos_rc=$?
-    zypos_out="$(printf '%s' "${input}" | "${ZYPOS}" ${extra_args[@]+"${extra_args[@]}"} --format json - 2>/dev/null)" || zypos_rc=$?
+    typos_out="$(printf '%s' "${input}" | typos --isolated ${extra_args[@]+"${extra_args[@]}"} --format json - 2>/dev/null)" || typos_rc=$?
+    zypos_out="$(printf '%s' "${input}" | "${ZYPOS}" --isolated ${extra_args[@]+"${extra_args[@]}"} --format json - 2>/dev/null)" || zypos_rc=$?
 
     if [[ "${typos_rc}" != "${zypos_rc}" ]]; then
         echo "FAIL [${name}]: exit code mismatch (typos=${typos_rc}, zypos=${zypos_rc})" >&2

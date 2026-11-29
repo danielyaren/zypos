@@ -9,6 +9,7 @@ const usage =
     \\
     \\Options:
     \\  -c, --config <PATH>     Load configuration from JSON file (default: zypos.json / .zypos.json)
+    \\  --isolated              Ignore implicit configuration files
     \\  --dump-config           Print effective resolved configuration as JSON and exit
     \\  -w, --write-changes     Write unambiguous fixes directly to files (or stdout for stdin)
     \\  --diff                  Print unified diff of unambiguous fixes without modifying files
@@ -58,6 +59,7 @@ pub fn main(init: std.process.Init) !u8 {
     var threads: usize = 0;
     var write_changes = false;
     var show_diff = false;
+    var isolated = false;
     var config_path: ?[]const u8 = null;
     var mode: Mode = .check;
     var paths: std.ArrayList([]const u8) = .empty;
@@ -79,6 +81,8 @@ pub fn main(init: std.process.Init) !u8 {
             show_diff = true;
         } else if (std.mem.eql(u8, arg, "--dump-config")) {
             mode = .dump_config;
+        } else if (std.mem.eql(u8, arg, "--isolated")) {
+            isolated = true;
         } else if (std.mem.eql(u8, arg, "--binary")) {
             cli_binary = true;
         } else if (std.mem.eql(u8, arg, "--hidden")) {
@@ -171,11 +175,14 @@ pub fn main(init: std.process.Init) !u8 {
         }
     }
 
-    var cfg = zypos.config.Config.load(arena, io, config_path) catch |err| {
-        try stderr.print("error: failed to load config: {s}\n", .{@errorName(err)});
-        try stderr.flush();
-        return @intFromEnum(zypos.ExitCode.err);
-    };
+    var cfg = if (isolated and config_path == null)
+        zypos.config.Config.init(arena)
+    else
+        zypos.config.Config.load(arena, io, config_path) catch |err| {
+            try stderr.print("error: failed to load config: {s}\n", .{@errorName(err)});
+            try stderr.flush();
+            return @intFromEnum(zypos.ExitCode.err);
+        };
 
     if (cli_locale) |l| cfg.locale = l;
     if (cli_hidden) |h| cfg.ignore_hidden = !h;
@@ -199,6 +206,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     const check_opts = zypos.checker.CheckOptions{
         .check_binary = cfg.binary,
+        .need_line_text = (fmt == .long or show_diff),
         .extend_identifiers = if (cfg.extend_identifiers.count() > 0) &cfg.extend_identifiers else null,
         .ignore_re = cfg.ignore_re.items,
         .ignore_ident_re = cfg.ignore_ident_re.items,
@@ -268,53 +276,59 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     if (fs_paths.items.len > 0) {
-        var collected_files: std.ArrayList([]const u8) = .empty;
-        zypos.walker.collectFiles(arena, io, fs_paths.items, walk_opts, &collected_files) catch |err| {
-            try stderr.print("error: failed to walk path: {s}\n", .{@errorName(err)});
-            try stderr.flush();
-            return @intFromEnum(zypos.ExitCode.err);
-        };
+        if (mode == .check) {
+            total_typos += zypos.walker.runParallelWalkCheck(
+                gpa,
+                io,
+                fs_paths.items,
+                walk_opts,
+                &dictionary,
+                .{
+                    .check_opts = check_opts,
+                    .check_filename = cfg.check_filename,
+                    .check_file = cfg.check_file,
+                    .write_changes = write_changes,
+                    .show_diff = show_diff,
+                    .fmt = fmt,
+                    .threads = threads,
+                },
+                stdout,
+            ) catch |err| {
+                try stderr.print("error: failed to walk path: {s}\n", .{@errorName(err)});
+                try stderr.flush();
+                return @intFromEnum(zypos.ExitCode.err);
+            };
+        } else {
+            var collected_files: std.ArrayList([]const u8) = .empty;
+            zypos.walker.collectFiles(arena, io, fs_paths.items, walk_opts, &collected_files) catch |err| {
+                try stderr.print("error: failed to walk path: {s}\n", .{@errorName(err)});
+                try stderr.flush();
+                return @intFromEnum(zypos.ExitCode.err);
+            };
 
-        switch (mode) {
-            .dump_config => unreachable,
-            .files => {
-                for (collected_files.items) |f| {
-                    try stdout.print("{s}\n", .{f});
-                }
-            },
-            .identifiers, .words => {
-                const cwd = Io.Dir.cwd();
-                for (collected_files.items) |f| {
-                    const data = cwd.readFileAlloc(io, f, arena, .unlimited) catch continue;
-                    var id_it = zypos.scanner.IdentifierIterator.init(data);
-                    while (id_it.next()) |ident| {
-                        if (mode == .identifiers) {
-                            try stdout.print("{s}\n", .{ident.slice});
-                        } else {
-                            var w_it = zypos.scanner.WordSplitter.init(ident);
-                            while (w_it.next()) |w| try stdout.print("{s}\n", .{w.slice});
+            switch (mode) {
+                .dump_config, .check => unreachable,
+                .files => {
+                    for (collected_files.items) |f| {
+                        try stdout.print("{s}\n", .{f});
+                    }
+                },
+                .identifiers, .words => {
+                    const cwd = Io.Dir.cwd();
+                    for (collected_files.items) |f| {
+                        const data = cwd.readFileAlloc(io, f, arena, .unlimited) catch continue;
+                        var id_it = zypos.scanner.IdentifierIterator.init(data);
+                        while (id_it.next()) |ident| {
+                            if (mode == .identifiers) {
+                                try stdout.print("{s}\n", .{ident.slice});
+                            } else {
+                                var w_it = zypos.scanner.WordSplitter.init(ident);
+                                while (w_it.next()) |w| try stdout.print("{s}\n", .{w.slice});
+                            }
                         }
                     }
-                }
-            },
-            .check => {
-                total_typos += try zypos.walker.runParallelCheck(
-                    gpa,
-                    io,
-                    collected_files.items,
-                    &dictionary,
-                    .{
-                        .check_opts = check_opts,
-                        .check_filename = cfg.check_filename,
-                        .check_file = cfg.check_file,
-                        .write_changes = write_changes,
-                        .show_diff = show_diff,
-                        .fmt = fmt,
-                        .threads = threads,
-                    },
-                    stdout,
-                );
-            },
+                },
+            }
         }
     }
 

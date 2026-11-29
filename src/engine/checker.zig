@@ -17,6 +17,7 @@ pub const TypoMatch = struct {
 
 pub const CheckOptions = struct {
     check_binary: bool = false,
+    need_line_text: bool = true,
     extend_identifiers: ?*const std.StringHashMap([]const u8) = null,
     ignore_re: []const nfa.Regex = &.{},
     ignore_ident_re: []const nfa.Regex = &.{},
@@ -26,6 +27,7 @@ const LineTracker = struct {
     data: []const u8,
     last_offset: usize = 0,
     last_line: usize = 1,
+    last_line_start: usize = 0,
 
     fn init(data: []const u8) LineTracker {
         return .{ .data = data };
@@ -37,30 +39,42 @@ const LineTracker = struct {
         line_text: []const u8,
     };
 
-    fn locate(self: *LineTracker, offset: usize) Location {
+    fn locate(self: *LineTracker, offset: usize, need_line_text: bool) Location {
         if (offset > self.last_offset) {
-            self.last_line += countNewlinesSimd(self.data[self.last_offset..offset]);
+            const nl = countNewlinesSimd(self.data[self.last_offset..offset]);
+            if (nl > 0) {
+                self.last_line += nl;
+                var ls = offset;
+                while (ls > 0 and self.data[ls - 1] != '\n') : (ls -= 1) {}
+                self.last_line_start = ls;
+            }
             self.last_offset = offset;
+        } else if (offset < self.last_offset) {
+            var ls = offset;
+            while (ls > 0 and self.data[ls - 1] != '\n') : (ls -= 1) {}
+            self.last_line_start = ls;
         }
 
-        var line_start = offset;
-        while (line_start > 0 and self.data[line_start - 1] != '\n') : (line_start -= 1) {}
-
-        var line_end = offset;
-        while (line_end < self.data.len and self.data[line_end] != '\n') : (line_end += 1) {}
-        if (line_end > line_start and self.data[line_end - 1] == '\r') {
-            line_end -= 1;
+        const line_start = self.last_line_start;
+        var line_text: []const u8 = "";
+        if (need_line_text) {
+            var line_end = offset;
+            while (line_end < self.data.len and self.data[line_end] != '\n') : (line_end += 1) {}
+            if (line_end > line_start and self.data[line_end - 1] == '\r') {
+                line_end -= 1;
+            }
+            line_text = self.data[line_start..line_end];
         }
 
         return .{
             .line_num = self.last_line,
             .byte_offset = offset - line_start,
-            .line_text = self.data[line_start..line_end],
+            .line_text = line_text,
         };
     }
 };
 
-fn countNewlinesSimd(slice: []const u8) usize {
+pub fn countNewlinesSimd(slice: []const u8) usize {
     var count: usize = 0;
     var i: usize = 0;
 
@@ -130,13 +144,6 @@ pub fn checkFilename(
     }
 }
 
-fn isInSpans(spans: []const nfa.Span, offset: usize) bool {
-    for (spans) |s| {
-        if (offset >= s.start and offset < s.end) return true;
-    }
-    return false;
-}
-
 pub fn checkBuffer(
     alloc: std.mem.Allocator,
     data: []const u8,
@@ -147,49 +154,107 @@ pub fn checkBuffer(
     if (data.len == 0) return;
     if (!options.check_binary and scanner.isBinary(data)) return;
 
+    const is_fast = options.ignore_re.len == 0 and
+        options.ignore_ident_re.len == 0 and
+        options.extend_identifiers == null and
+        dictionary.extend_words == null and
+        dictionary.locale == .en;
+
+    if (is_fast) {
+        try checkBufferImpl(true, alloc, data, dictionary, options, out_matches);
+    } else {
+        try checkBufferImpl(false, alloc, data, dictionary, options, out_matches);
+    }
+}
+
+fn checkBufferImpl(
+    comptime fast_mode: bool,
+    alloc: std.mem.Allocator,
+    data: []const u8,
+    dictionary: *const dict.Dictionary,
+    options: CheckOptions,
+    out_matches: *std.ArrayList(TypoMatch),
+) !void {
     var ignored_spans: std.ArrayList(nfa.Span) = .empty;
-    defer ignored_spans.deinit(alloc);
-    if (options.ignore_re.len > 0) {
+    defer if (!fast_mode) ignored_spans.deinit(alloc);
+
+    if (!fast_mode and options.ignore_re.len > 0) {
         for (options.ignore_re) |*re| {
             try re.findAll(alloc, data, &ignored_spans);
         }
+        if (options.ignore_re.len > 1 and ignored_spans.items.len > 1) {
+            std.mem.sort(nfa.Span, ignored_spans.items, {}, struct {
+                fn lessThan(_: void, a: nfa.Span, b: nfa.Span) bool {
+                    return a.start < b.start;
+                }
+            }.lessThan);
+        }
     }
 
+    const main_table = if (fast_mode) dictionary.main_table else undefined;
+    var span_idx: usize = 0;
     var lines = LineTracker.init(data);
     var id_it = scanner.IdentifierIterator.init(data);
 
     while (id_it.next()) |ident| {
-        if (ignored_spans.items.len > 0 and isInSpans(ignored_spans.items, ident.offset)) {
+        if (!fast_mode) {
+            if (ignored_spans.items.len > 0) {
+                const spans = ignored_spans.items;
+                while (span_idx < spans.len and spans[span_idx].end <= ident.offset) : (span_idx += 1) {}
+                if (span_idx < spans.len and ident.offset >= spans[span_idx].start) {
+                    continue;
+                }
+            }
+
+            if (options.ignore_ident_re.len > 0) {
+                var skip_ident = false;
+                for (options.ignore_ident_re) |*re| {
+                    if (re.isMatch(ident.slice)) {
+                        skip_ident = true;
+                        break;
+                    }
+                }
+                if (skip_ident) continue;
+            }
+
+            if (options.extend_identifiers) |ext_ids| {
+                if (ext_ids.get(ident.slice)) |replacement| {
+                    if (!std.mem.eql(u8, replacement, ident.slice)) {
+                        const loc = lines.locate(ident.offset, options.need_line_text);
+                        try out_matches.append(alloc, .{
+                            .line_num = loc.line_num,
+                            .byte_offset = loc.byte_offset,
+                            .abs_offset = ident.offset,
+                            .typo = ident.slice,
+                            .corrections = .{ .packed_values = replacement, .count = 1 },
+                            .word_case = .lower,
+                            .line_text = loc.line_text,
+                        });
+                    }
+                    continue;
+                }
+            }
+        }
+
+        if (ident.is_lower_ascii) {
+            if (ident.slice.len < 2) continue;
+            const corr_opt = if (fast_mode)
+                main_table.getLower(ident.slice)
+            else
+                dictionary.lookupLower(ident.slice);
+            if (corr_opt) |corr| {
+                const loc = lines.locate(ident.offset, options.need_line_text);
+                try out_matches.append(alloc, .{
+                    .line_num = loc.line_num,
+                    .byte_offset = loc.byte_offset,
+                    .abs_offset = ident.offset,
+                    .typo = ident.slice,
+                    .corrections = corr,
+                    .word_case = .lower,
+                    .line_text = loc.line_text,
+                });
+            }
             continue;
-        }
-
-        if (options.ignore_ident_re.len > 0) {
-            var skip_ident = false;
-            for (options.ignore_ident_re) |*re| {
-                if (re.isMatch(ident.slice)) {
-                    skip_ident = true;
-                    break;
-                }
-            }
-            if (skip_ident) continue;
-        }
-
-        if (options.extend_identifiers) |ext_ids| {
-            if (ext_ids.get(ident.slice)) |replacement| {
-                if (!std.mem.eql(u8, replacement, ident.slice)) {
-                    const loc = lines.locate(ident.offset);
-                    try out_matches.append(alloc, .{
-                        .line_num = loc.line_num,
-                        .byte_offset = loc.byte_offset,
-                        .abs_offset = ident.offset,
-                        .typo = ident.slice,
-                        .corrections = .{ .packed_values = replacement, .count = 1 },
-                        .word_case = .lower,
-                        .line_text = loc.line_text,
-                    });
-                }
-                continue;
-            }
         }
 
         var word_it = scanner.WordSplitter.init(ident);
@@ -198,13 +263,13 @@ pub fn checkBuffer(
             const first = word.slice[0];
             if (first >= '0' and first <= '9') continue;
 
-            const corr_opt = if (word.is_lower_ascii)
-                dictionary.lookupLower(word.slice)
+            const corr_opt = if (fast_mode)
+                (if (word.is_lower_ascii) main_table.getLower(word.slice) else main_table.getFoldCase(word.slice))
             else
-                dictionary.lookup(word.slice);
+                (if (word.is_lower_ascii) dictionary.lookupLower(word.slice) else dictionary.lookup(word.slice));
 
             if (corr_opt) |corr| {
-                const loc = lines.locate(word.offset);
+                const loc = lines.locate(word.offset, options.need_line_text);
                 try out_matches.append(alloc, .{
                     .line_num = loc.line_num,
                     .byte_offset = loc.byte_offset,
@@ -252,6 +317,39 @@ test "checkBuffer finds typos with accurate line and byte_offset" {
     try std.testing.expectEqual(@as(usize, 16), matches.items[2].byte_offset);
     try std.testing.expectEqualStrings("TEH", matches.items[2].typo);
     try std.testing.expectEqual(dict.Case.upper, matches.items[2].word_case);
+}
+
+test "checkBuffer fast_mode matches general_mode across 64-byte boundaries and edge cases" {
+    const gpa = std.testing.allocator;
+    const dictionary = dict.Dictionary.initBuiltin(.en);
+
+    // Pad prefixes so tokens cross offset 64, UUID starts at offset 56, etc.
+    const pad56 = "                                                        ";
+    const sample = pad56 ++
+        "550e8400-e29b-41d4-a716-446655440000 " ++
+        "supercalifragilistic_teh_mispelling " ++
+        "https://teh.example.com/teh teh@example.com " ++
+        "\\nteh \\\\nteh 0xdeadbeef01234567 aaaaaaaaaaaaaaaa " ++
+        "camelCaseTeh HTTPServerTeh clockw\xc3\xadse_TEH";
+
+    var fast_matches: std.ArrayList(TypoMatch) = .empty;
+    defer fast_matches.deinit(gpa);
+    var gen_matches: std.ArrayList(TypoMatch) = .empty;
+    defer gen_matches.deinit(gpa);
+
+    try checkBufferImpl(true, gpa, sample, &dictionary, .{}, &fast_matches);
+    try checkBufferImpl(false, gpa, sample, &dictionary, .{}, &gen_matches);
+
+    try std.testing.expectEqual(gen_matches.items.len, fast_matches.items.len);
+    for (gen_matches.items, fast_matches.items) |g, f| {
+        try std.testing.expectEqual(g.line_num, f.line_num);
+        try std.testing.expectEqual(g.byte_offset, f.byte_offset);
+        try std.testing.expectEqual(g.abs_offset, f.abs_offset);
+        try std.testing.expectEqualStrings(g.typo, f.typo);
+        try std.testing.expectEqual(g.word_case, f.word_case);
+        try std.testing.expectEqualStrings(g.corrections.packed_values, f.corrections.packed_values);
+        try std.testing.expectEqualStrings(g.line_text, f.line_text);
+    }
 }
 
 test "fuzz checkBuffer never crashes on arbitrary bytes" {

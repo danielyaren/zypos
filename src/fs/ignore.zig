@@ -19,6 +19,14 @@ pub const IgnoreScope = struct {
     parent: ?*const IgnoreScope = null,
     base_rel: []const u8 = "",
     rules: []const Rule = &.{},
+    has_anchored: bool = false,
+
+    pub fn rulesHaveAnchored(rules: []const Rule) bool {
+        for (rules) |r| {
+            if (r.anchored) return true;
+        }
+        return false;
+    }
 
     pub fn parseRules(alloc: std.mem.Allocator, content: []const u8) ![]Rule {
         var list: std.ArrayList(Rule) = .empty;
@@ -82,33 +90,26 @@ pub const IgnoreScope = struct {
         return list.items;
     }
 
-    /// Evaluates outer-to-inner so deeper/later rules override earlier ones (gitignore semantics).
+    /// Evaluates inner-to-outer and back-to-front so the deepest/latest matching rule wins immediately.
     pub fn isIgnored(self: *const IgnoreScope, rel_path: []const u8, basename: []const u8, is_dir: bool) bool {
-        var chain: [64]*const IgnoreScope = undefined;
-        var depth: usize = 0;
         var cur: ?*const IgnoreScope = self;
-        while (cur) |s| : (cur = s.parent) {
-            if (depth < chain.len) {
-                chain[depth] = s;
-                depth += 1;
+        while (cur) |scope| : (cur = scope.parent) {
+            if (scope.rules.len == 0) continue;
+
+            var scope_rel: []const u8 = rel_path;
+            if (scope.base_rel.len > 0) {
+                if (std.mem.startsWith(u8, rel_path, scope.base_rel) and
+                    rel_path.len > scope.base_rel.len and
+                    rel_path[scope.base_rel.len] == '/')
+                {
+                    scope_rel = rel_path[scope.base_rel.len + 1 ..];
+                }
             }
-        }
 
-        var ignored = false;
-        var idx = depth;
-        while (idx > 0) {
-            idx -= 1;
-            const scope = chain[idx];
-            const scope_rel: []const u8 = if (scope.base_rel.len == 0)
-                rel_path
-            else if (std.mem.startsWith(u8, rel_path, scope.base_rel) and
-                rel_path.len > scope.base_rel.len and
-                rel_path[scope.base_rel.len] == '/')
-                rel_path[scope.base_rel.len + 1 ..]
-            else
-                rel_path;
-
-            for (scope.rules) |rule| {
+            var idx = scope.rules.len;
+            while (idx > 0) {
+                idx -= 1;
+                const rule = scope.rules[idx];
                 if (rule.dir_only and !is_dir) continue;
                 const matched = switch (rule.kind) {
                     .exact_name => std.mem.eql(u8, basename, rule.pattern),
@@ -119,11 +120,11 @@ pub const IgnoreScope = struct {
                         globMatch(rule.pattern, basename),
                 };
                 if (matched) {
-                    ignored = !rule.negated;
+                    return !rule.negated;
                 }
             }
         }
-        return ignored;
+        return false;
     }
 };
 
@@ -220,35 +221,92 @@ fn globMatchInner(pat: []const u8, txt: []const u8) bool {
     return ti == txt.len;
 }
 
+fn packExt(comptime s: []const u8) u64 {
+    comptime {
+        std.debug.assert(s.len >= 1 and s.len <= 6);
+    }
+    var key: u64 = 0;
+    for (s) |c| {
+        key = (key << 8) | c;
+    }
+    return key;
+}
+
 pub fn isDefaultSkippedFile(basename: []const u8) bool {
-    if (std.mem.eql(u8, basename, "Cargo.lock") or
-        std.mem.eql(u8, basename, "package-lock.json") or
-        std.mem.eql(u8, basename, "yarn.lock") or
-        std.mem.eql(u8, basename, "pnpm-lock.yaml") or
-        std.mem.eql(u8, basename, "go.sum") or
-        std.mem.eql(u8, basename, "Gemfile.lock") or
-        std.mem.eql(u8, basename, "poetry.lock") or
-        std.mem.eql(u8, basename, "composer.lock"))
-    {
-        return true;
+    switch (basename.len) {
+        6 => if (std.mem.eql(u8, basename, "go.sum")) return true,
+        9 => if (std.mem.eql(u8, basename, "yarn.lock")) return true,
+        10 => if (std.mem.eql(u8, basename, "Cargo.lock")) return true,
+        11 => if (std.mem.eql(u8, basename, "poetry.lock")) return true,
+        12 => if (std.mem.eql(u8, basename, "Gemfile.lock")) return true,
+        13 => if (std.mem.eql(u8, basename, "composer.lock")) return true,
+        14 => if (std.mem.eql(u8, basename, "pnpm-lock.yaml")) return true,
+        17 => if (std.mem.eql(u8, basename, "package-lock.json")) return true,
+        else => {},
     }
 
     const dot = std.mem.lastIndexOfScalar(u8, basename, '.') orelse return false;
     const ext = basename[dot + 1 ..];
     if (ext.len == 0 or ext.len > 6) return false;
 
-    const skip_exts = [_][]const u8{
-        "png",   "jpg",   "jpeg",  "gif",   "webp", "ico",   "bmp",   "tiff",
-        "pdf",   "wasm",  "o",     "obj",   "a",    "lib",   "so",    "dylib",
-        "dll",   "exe",   "bin",   "zip",   "gz",   "tgz",   "bz2",   "xz",
-        "zst",   "tar",   "7z",    "rar",   "jar",  "war",   "woff",  "woff2",
-        "ttf",   "otf",   "eot",   "mp3",   "mp4",  "mov",   "avi",   "mkv",
-        "wav",   "flac",  "ogg",   "pyc",   "pyo",  "class", "sqlite", "db",
-    };
-    for (skip_exts) |se| {
-        if (std.ascii.eqlIgnoreCase(ext, se)) return true;
+    var key: u64 = 0;
+    for (ext) |c| {
+        const lc: u8 = if (c >= 'A' and c <= 'Z') c | 0x20 else c;
+        key = (key << 8) | lc;
     }
-    return false;
+
+    return switch (key) {
+        packExt("png"),
+        packExt("jpg"),
+        packExt("jpeg"),
+        packExt("gif"),
+        packExt("webp"),
+        packExt("ico"),
+        packExt("bmp"),
+        packExt("tiff"),
+        packExt("pdf"),
+        packExt("wasm"),
+        packExt("o"),
+        packExt("obj"),
+        packExt("a"),
+        packExt("lib"),
+        packExt("so"),
+        packExt("dylib"),
+        packExt("dll"),
+        packExt("exe"),
+        packExt("bin"),
+        packExt("zip"),
+        packExt("gz"),
+        packExt("tgz"),
+        packExt("bz2"),
+        packExt("xz"),
+        packExt("zst"),
+        packExt("tar"),
+        packExt("7z"),
+        packExt("rar"),
+        packExt("jar"),
+        packExt("war"),
+        packExt("woff"),
+        packExt("woff2"),
+        packExt("ttf"),
+        packExt("otf"),
+        packExt("eot"),
+        packExt("mp3"),
+        packExt("mp4"),
+        packExt("mov"),
+        packExt("avi"),
+        packExt("mkv"),
+        packExt("wav"),
+        packExt("flac"),
+        packExt("ogg"),
+        packExt("pyc"),
+        packExt("pyo"),
+        packExt("class"),
+        packExt("sqlite"),
+        packExt("db"),
+        => true,
+        else => false,
+    };
 }
 
 test "gitignore exact, extension, glob, negation, and directory rules" {
@@ -273,4 +331,41 @@ test "gitignore exact, extension, glob, negation, and directory rules" {
     try std.testing.expect(!scope.isIgnored("build", "build", false));
     try std.testing.expect(scope.isIgnored("docs/a/b/c.tmp", "c.tmp", false));
     try std.testing.expect(!scope.isIgnored("src/main.zig", "main.zig", false));
+}
+
+test "nested ignore scopes and default skipped files" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+
+    const outer_rules = try IgnoreScope.parseRules(alloc, "*.log\nbuild/\n");
+    const outer = IgnoreScope{
+        .rules = outer_rules,
+        .has_anchored = IgnoreScope.rulesHaveAnchored(outer_rules),
+    };
+    const inner_rules = try IgnoreScope.parseRules(alloc, "!keep.log\nsub/secret.txt\n");
+    const inner = IgnoreScope{
+        .parent = &outer,
+        .base_rel = "pkg",
+        .rules = inner_rules,
+        .has_anchored = outer.has_anchored or IgnoreScope.rulesHaveAnchored(inner_rules),
+    };
+
+    try std.testing.expect(!outer.has_anchored);
+    try std.testing.expect(inner.has_anchored);
+    try std.testing.expect(inner.isIgnored("pkg/app.log", "app.log", false));
+    try std.testing.expect(!inner.isIgnored("pkg/keep.log", "keep.log", false));
+    try std.testing.expect(inner.isIgnored("pkg/sub/secret.txt", "secret.txt", false));
+    try std.testing.expect(!inner.isIgnored("pkg/other/secret.txt", "secret.txt", false));
+
+    try std.testing.expect(isDefaultSkippedFile("Cargo.lock"));
+    try std.testing.expect(isDefaultSkippedFile("package-lock.json"));
+    try std.testing.expect(isDefaultSkippedFile("logo.PNG"));
+    try std.testing.expect(isDefaultSkippedFile("font.WOFF2"));
+    try std.testing.expect(isDefaultSkippedFile("archive.7z"));
+    try std.testing.expect(isDefaultSkippedFile("audio.mp3"));
+    try std.testing.expect(!isDefaultSkippedFile("main.zig"));
+    try std.testing.expect(!isDefaultSkippedFile("lib.rs"));
+    try std.testing.expect(!isDefaultSkippedFile("README.txt"));
 }

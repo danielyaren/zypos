@@ -34,17 +34,26 @@ pub fn writeMatch(
 
 fn writeJsonString(writer: *Io.Writer, s: []const u8) Io.Writer.Error!void {
     try writer.writeByte('"');
-    for (s) |c| {
-        switch (c) {
-            '"' => try writer.writeAll("\\\""),
-            '\\' => try writer.writeAll("\\\\"),
-            '\n' => try writer.writeAll("\\n"),
-            '\r' => try writer.writeAll("\\r"),
-            '\t' => try writer.writeAll("\\t"),
-            0x00...0x08, 0x0b, 0x0c, 0x0e...0x1f => try writer.print("\\u{x:0>4}", .{c}),
-            else => try writer.writeByte(c),
+    var run_start: usize = 0;
+    for (s, 0..) |c, i| {
+        const esc: ?[]const u8 = switch (c) {
+            '"' => "\\\"",
+            '\\' => "\\\\",
+            '\n' => "\\n",
+            '\r' => "\\r",
+            '\t' => "\\t",
+            0x00...0x08, 0x0b, 0x0c, 0x0e...0x1f => null,
+            else => continue,
+        };
+        if (i > run_start) try writer.writeAll(s[run_start..i]);
+        if (esc) |e| {
+            try writer.writeAll(e);
+        } else {
+            try writer.print("\\u{x:0>4}", .{c});
         }
+        run_start = i + 1;
     }
+    if (run_start < s.len) try writer.writeAll(s[run_start..]);
     try writer.writeByte('"');
 }
 

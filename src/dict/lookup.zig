@@ -27,7 +27,7 @@ pub const Table = struct {
     num_entries: u32,
     num_groups: usize,
     bloom_mask: usize,
-    bloom: ?[*]const u64,
+    bloom: [*]const u64,
     ctrl: [*]const u8,
     slots: [*]const format.Slot,
     pool: []const u8,
@@ -38,11 +38,9 @@ pub const Table = struct {
         std.debug.assert(std.mem.eql(u8, &hdr.magic, &format.table_magic));
         std.debug.assert(hdr.version == format.format_version);
         std.debug.assert(hdr.capacity >= format.group_width and (hdr.capacity & (hdr.capacity - 1)) == 0);
+        std.debug.assert(hdr.bloom_words >= 1 and (hdr.bloom_words & (hdr.bloom_words - 1)) == 0);
 
-        const bloom_ptr: ?[*]const u64 = if (hdr.bloom_words > 0)
-            @ptrCast(@alignCast(bytes.ptr + hdr.bloom_offset))
-        else
-            null;
+        const bloom_ptr: [*]const u64 = @ptrCast(@alignCast(bytes.ptr + hdr.bloom_offset));
         const ctrl_ptr: [*]const u8 = bytes.ptr + hdr.ctrl_offset;
         const slots_ptr: [*]const format.Slot = @ptrCast(@alignCast(bytes.ptr + hdr.slots_offset));
         const pool_slice = bytes[hdr.pool_offset..][0..hdr.pool_len];
@@ -52,7 +50,7 @@ pub const Table = struct {
             .max_key_len = hdr.max_key_len,
             .num_entries = hdr.num_entries,
             .num_groups = @as(usize, hdr.capacity) / format.group_width,
-            .bloom_mask = if (hdr.bloom_words > 0) @as(usize, hdr.bloom_words) - 1 else 0,
+            .bloom_mask = @as(usize, hdr.bloom_words) - 1,
             .bloom = bloom_ptr,
             .ctrl = ctrl_ptr,
             .slots = slots_ptr,
@@ -60,18 +58,16 @@ pub const Table = struct {
         };
     }
 
-    pub inline fn getLower(self: Table, lower_word: []const u8) ?Corrections {
-        if (lower_word.len < self.min_key_len or lower_word.len > self.max_key_len) {
+    pub inline fn getImpl(self: Table, word: []const u8, comptime fold_case: bool) ?Corrections {
+        if (word.len < self.min_key_len or word.len > self.max_key_len) {
             return null;
         }
 
-        const h = format.hashWord(lower_word);
+        const h = if (fold_case) format.hashWordFoldCase(word) else format.hashWord(word);
 
-        if (self.bloom) |b| {
-            const bmask = format.bloomMask(h);
-            if ((b[format.bloomBucket(h, self.bloom_mask)] & bmask) != bmask) {
-                return null;
-            }
+        const bmask = format.bloomMask(h);
+        if ((self.bloom[format.bloomBucket(h, self.bloom_mask)] & bmask) != bmask) {
+            return null;
         }
 
         const tag = format.h2Tag(h);
@@ -91,9 +87,13 @@ pub const Table = struct {
                 match_mask &= match_mask - 1;
 
                 const slot = self.slots[base + bit];
-                if (slot.key_len == lower_word.len) {
+                if (slot.key_len == word.len) {
                     const key_slice = self.pool[slot.key_off..][0..slot.key_len];
-                    if (std.mem.eql(u8, key_slice, lower_word)) {
+                    const eq = if (fold_case)
+                        format.eqlLowerAscii(key_slice, word)
+                    else
+                        std.mem.eql(u8, key_slice, word);
+                    if (eq) {
                         return .{
                             .packed_values = self.pool[slot.val_off..][0..slot.val_total_len],
                             .count = slot.corr_count,
@@ -109,6 +109,14 @@ pub const Table = struct {
 
             group = (group + 1) & group_mask;
         }
+    }
+
+    pub inline fn getLower(self: Table, lower_word: []const u8) ?Corrections {
+        return self.getImpl(lower_word, false);
+    }
+
+    pub inline fn getFoldCase(self: Table, word: []const u8) ?Corrections {
+        return self.getImpl(word, true);
     }
 };
 
@@ -244,12 +252,28 @@ pub const Dictionary = struct {
                 if (std.mem.eql(u8, replacement, word)) return null;
                 return .{ .packed_values = replacement, .count = 1 };
             }
+            var lower_buf: [64]u8 = undefined;
+            const lower = toLowerAsciiBuf(word, &lower_buf) orelse return null;
+            if (ext.get(lower)) |replacement| {
+                if (std.mem.eql(u8, replacement, lower)) return null;
+                return .{ .packed_values = replacement, .count = 1 };
+            }
+            if (self.main_table.getLower(lower)) |corr| {
+                return corr;
+            }
+            if (self.locale.varsIndex()) |idx| {
+                return self.vars_tables[idx].getLower(lower);
+            }
+            return null;
         }
 
-        var lower_buf: [64]u8 = undefined;
-        const lower = toLowerAsciiBuf(word, &lower_buf) orelse return null;
-
-        return self.lookupLower(lower);
+        if (self.main_table.getFoldCase(word)) |corr| {
+            return corr;
+        }
+        if (self.locale.varsIndex()) |idx| {
+            return self.vars_tables[idx].getFoldCase(word);
+        }
+        return null;
     }
 };
 

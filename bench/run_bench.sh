@@ -29,5 +29,5 @@ hyperfine \
     --warmup 3 \
     --ignore-failure \
     --export-markdown "${REPO_ROOT}/bench/latest.md" \
-    "typos '${TARGET_DIR}'" \
-    "'${ZYPOS_BIN}' '${TARGET_DIR}'"
+    "typos --isolated '${TARGET_DIR}'" \
+    "'${ZYPOS_BIN}' --isolated '${TARGET_DIR}'"
