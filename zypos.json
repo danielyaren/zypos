@@ -1,0 +1,24 @@
+{
+  "files": {
+    "ignore-hidden": true,
+    "extend-exclude": [
+      "assets/upstream/",
+      "tests/differential.sh"
+    ]
+  },
+  "default": {
+    "binary": false,
+    "check-filename": true,
+    "check-file": true,
+    "locale": "en",
+    "extend-words": {
+      "teh": "teh",
+      "aache": "aache",
+      "iit": "iit"
+    },
+    "extend-identifiers": {
+      "__TRU64__": "__TRU64__",
+      "foo__TRU64__": "foo__TRU64__"
+    }
+  }
+}
