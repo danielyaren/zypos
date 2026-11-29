@@ -1,15 +1,12 @@
-//! SIMD-accelerated tokenizer, identifier extractor, false-positive filters,
-//! and code-aware word splitter. Zero heap allocations on the hot path.
 const std = @import("std");
 
 pub const Token = struct {
     slice: []const u8,
     offset: usize,
-    /// True when the splitter already proved every byte is lowercase ASCII `[a-z]`.
+    /// True when every byte is guaranteed lowercase ASCII `[a-z]`.
     is_lower_ascii: bool = false,
 };
 
-/// Fast SIMD binary file detection: scans up to the first 8192 bytes for a NUL byte.
 pub fn isBinary(data: []const u8) bool {
     const check_len = @min(data.len, 8192);
     const slice = data[0..check_len];
@@ -30,14 +27,13 @@ pub fn isBinary(data: []const u8) bool {
     return false;
 }
 
-/// 256-byte LUT for fast ASCII byte classification.
 const Class = struct {
     const none: u8 = 0;
     const lower: u8 = 1;
     const upper: u8 = 2;
     const digit: u8 = 4;
     const under: u8 = 8;
-    const hex_extra: u8 = 16; // a-f, A-F
+    const hex_extra: u8 = 16;
     const non_ascii: u8 = 32;
 
     const ident_mask: u8 = lower | upper | digit | under;
@@ -75,12 +71,10 @@ pub inline fn isAsciiHex(b: u8) bool {
     return (byte_class[b] & Class.hex_mask) != 0;
 }
 
-/// Check if a byte starts an identifier (ASCII ident or UTF-8 letter/non-ASCII lead byte).
 inline fn isIdentByte(b: u8) bool {
     return (byte_class[b] & (Class.ident_mask | Class.non_ascii)) != 0;
 }
 
-/// SIMD helper: classify 32 bytes for ASCII identifier membership + non-ASCII presence.
 inline fn simdIdentMask32(chunk: @Vector(32, u8)) u32 {
     const is_lower = (chunk >= @as(@Vector(32, u8), @splat('a'))) & (chunk <= @as(@Vector(32, u8), @splat('z')));
     const is_upper = (chunk >= @as(@Vector(32, u8), @splat('A'))) & (chunk <= @as(@Vector(32, u8), @splat('Z')));
@@ -90,7 +84,6 @@ inline fn simdIdentMask32(chunk: @Vector(32, u8)) u32 {
     return @bitCast(is_lower | is_upper | is_digit | is_under | is_non_ascii);
 }
 
-/// Skip forward past non-identifier bytes using 32-byte SIMD chunks.
 inline fn skipNonIdent(data: []const u8, start: usize) usize {
     var i = start;
     while (i + 32 <= data.len) : (i += 32) {
@@ -104,7 +97,6 @@ inline fn skipNonIdent(data: []const u8, start: usize) usize {
     return i;
 }
 
-/// Advance through identifier bytes using 32-byte SIMD chunks.
 inline fn scanIdentEnd(data: []const u8, start: usize) usize {
     var i = start;
     while (i + 32 <= data.len) : (i += 32) {
@@ -118,7 +110,6 @@ inline fn scanIdentEnd(data: []const u8, start: usize) usize {
     return i;
 }
 
-/// Check if `data[pos..]` starts a UUID: 8-4-4-4-12 hex digits.
 fn isUuidAt(data: []const u8, pos: usize) bool {
     if (pos + 36 > data.len) return false;
     const s = data[pos..][0..36];
@@ -127,21 +118,17 @@ fn isUuidAt(data: []const u8, pos: usize) bool {
         if (idx == 8 or idx == 13 or idx == 18 or idx == 23) continue;
         if (!isAsciiHex(c)) return false;
     }
-    // Ensure not followed immediately by another ident char
     if (pos + 36 < data.len and isIdentByte(data[pos + 36])) return false;
     return true;
 }
 
-/// Check if an identifier is a hex literal (`0x...`) or long hex hash.
 fn isHexToken(tok: []const u8) bool {
-    // 0x... / 0X...
     if (tok.len >= 3 and tok[0] == '0' and (tok[1] == 'x' or tok[1] == 'X')) {
         for (tok[2..]) |c| {
             if (!isAsciiHex(c) and c != '_') return false;
         }
         return true;
     }
-    // Long hex hash (>= 8 hex chars with at least one digit, or >= 16 all-hex)
     if (tok.len >= 8) {
         var has_digit = false;
         var all_hex = true;
@@ -169,8 +156,6 @@ inline fn isEmailDomainChar(c: u8) bool {
     return isAsciiIdent(c) or c == '.' or c == '-';
 }
 
-/// Iterator that yields code identifiers from a raw byte buffer,
-/// skipping URLs, emails, UUIDs, hex literals/hashes, and C-escape prefixes.
 pub const IdentifierIterator = struct {
     data: []const u8,
     pos: usize = 0,
@@ -188,7 +173,6 @@ pub const IdentifierIterator = struct {
                 return null;
             }
 
-            // Heuristic 1: UUID (8-4-4-4-12 hex)
             if (isUuidAt(data, start)) {
                 self.pos = start + 36;
                 continue;
@@ -197,7 +181,6 @@ pub const IdentifierIterator = struct {
             const end = scanIdentEnd(data, start);
             const slice = data[start..end];
 
-            // Heuristic 2: URL (`scheme://...`)
             if (end + 3 <= data.len and data[end] == ':' and data[end + 1] == '/' and data[end + 2] == '/') {
                 var u = end + 3;
                 while (u < data.len and !isUrlDelim(data[u])) : (u += 1) {}
@@ -205,7 +188,6 @@ pub const IdentifierIterator = struct {
                 continue;
             }
 
-            // Heuristic 3: Email (`user@domain.tld`)
             if (end + 1 < data.len and data[end] == '@' and isAsciiAlpha(data[end + 1])) {
                 var e = end + 1;
                 var has_dot = false;
@@ -220,9 +202,8 @@ pub const IdentifierIterator = struct {
 
             self.pos = end;
 
-            // Heuristic 4: C-escape prefix (`\nteh`, `\x74eh`, `\u1234`)
+            // Odd number of preceding backslashes indicates a C-escape prefix (e.g. `\nteh`, not `\\nteh`).
             if (start > 0 and data[start - 1] == '\\') {
-                // Only treat as escape if not preceded by an even number of backslashes (i.e. `\\`)
                 var bs_count: usize = 0;
                 var p = start;
                 while (p > 0 and data[p - 1] == '\\') {
@@ -240,7 +221,6 @@ pub const IdentifierIterator = struct {
                 }
             }
 
-            // Heuristic 5: Hex literal or hex hash (fast-guarded on first char)
             if ((slice[0] == '0' and slice.len >= 3) or (slice.len >= 8 and isAsciiHex(slice[0]))) {
                 if (isHexToken(slice)) {
                     continue;
@@ -253,11 +233,6 @@ pub const IdentifierIterator = struct {
     }
 };
 
-/// Zero-allocation iterator splitting a single identifier into sub-words:
-/// - `snake_case` -> `snake`, `case`
-/// - `camelCase` -> `camel`, `Case`
-/// - `HTTPServer` -> `HTTP`, `Server`
-/// - `v2teh` -> `v`, `2`, `teh`
 pub const WordSplitter = struct {
     ident: []const u8,
     base_offset: usize,
@@ -273,32 +248,27 @@ pub const WordSplitter = struct {
 
     pub fn next(self: *WordSplitter) ?Token {
         const s = self.ident;
-        // Skip underscores
         while (self.pos < s.len and s[self.pos] == '_') : (self.pos += 1) {}
         if (self.pos >= s.len) return null;
 
         const start = self.pos;
         const first = s[start];
 
-        // Digit run (e.g. `2` in `v2teh`)
         if (first >= '0' and first <= '9') {
             self.pos += 1;
             while (self.pos < s.len and s[self.pos] >= '0' and s[self.pos] <= '9') : (self.pos += 1) {}
             return .{ .slice = s[start..self.pos], .offset = self.base_offset + start };
         }
 
-        // Uppercase start: either `Title` (`Server`), `UPPER` (`TEH`), or `ACRONYM` (`HTTP` before `Server`)
         if (first >= 'A' and first <= 'Z') {
             self.pos += 1;
             if (self.pos < s.len and s[self.pos] >= 'A' and s[self.pos] <= 'Z') {
-                // Run of uppercase letters
                 while (self.pos < s.len and s[self.pos] >= 'A' and s[self.pos] <= 'Z') : (self.pos += 1) {}
-                // If followed by lowercase, backtrack 1 byte so `HTTPServer` -> `HTTP` + `Server`
+                // Backtrack 1 byte before lowercase so `HTTPServer` splits as `HTTP` + `Server`.
                 if (self.pos < s.len and s[self.pos] >= 'a' and s[self.pos] <= 'z') {
                     self.pos -= 1;
                 }
             } else {
-                // Title case: consume following lowercase / non-ASCII bytes
                 while (self.pos < s.len) : (self.pos += 1) {
                     const c = s[self.pos];
                     if ((c >= 'a' and c <= 'z') or c >= 0x80) continue;
@@ -308,7 +278,6 @@ pub const WordSplitter = struct {
             return .{ .slice = s[start..self.pos], .offset = self.base_offset + start };
         }
 
-        // Lowercase or non-ASCII start: consume until uppercase, digit, or underscore
         var pure_lower_ascii = (first >= 'a' and first <= 'z');
         self.pos += 1;
         while (self.pos < s.len) : (self.pos += 1) {

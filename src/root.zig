@@ -1,4 +1,3 @@
-//! zypos core library: high-performance source-code spell checker.
 const std = @import("std");
 
 pub const dict = @import("dict/lookup.zig");

@@ -1,14 +1,13 @@
-//! Core buffer spell-checking engine with lazy SIMD line/column computation.
 const std = @import("std");
 const dict = @import("../dict/lookup.zig");
 const scanner = @import("../tokenize/scanner.zig");
 const nfa = @import("../regex/nfa.zig");
 
 pub const TypoMatch = struct {
+    /// 1-based line number; 0 indicates a filename match.
     line_num: usize,
-    /// 0-based byte offset within the line (matches crate-ci/typos JSON output).
+    /// 0-based byte offset within the line (or within the basename when `line_num == 0`).
     byte_offset: usize,
-    /// 0-based byte offset within the full buffer.
     abs_offset: usize,
     typo: []const u8,
     corrections: dict.Corrections,
@@ -23,7 +22,6 @@ pub const CheckOptions = struct {
     ignore_ident_re: []const nfa.Regex = &.{},
 };
 
-/// Lazy line/column tracker: performs zero work on files without typos.
 const LineTracker = struct {
     data: []const u8,
     last_offset: usize = 0,
@@ -45,11 +43,9 @@ const LineTracker = struct {
             self.last_offset = offset;
         }
 
-        // Find start of current line
         var line_start = offset;
         while (line_start > 0 and self.data[line_start - 1] != '\n') : (line_start -= 1) {}
 
-        // Find end of current line
         var line_end = offset;
         while (line_end < self.data.len and self.data[line_end] != '\n') : (line_end += 1) {}
         if (line_end > line_start and self.data[line_end - 1] == '\r') {
@@ -83,7 +79,6 @@ fn countNewlinesSimd(slice: []const u8) usize {
     return count;
 }
 
-/// Check a file's basename for spelling mistakes (emits matches with line_num = 0).
 pub fn checkFilename(
     alloc: std.mem.Allocator,
     path: []const u8,
@@ -142,7 +137,6 @@ fn isInSpans(spans: []const nfa.Span, offset: usize) bool {
     return false;
 }
 
-/// Check a single file/stdin buffer and append all typo matches into `out_matches`.
 pub fn checkBuffer(
     alloc: std.mem.Allocator,
     data: []const u8,
@@ -153,7 +147,6 @@ pub fn checkBuffer(
     if (data.len == 0) return;
     if (!options.check_binary and scanner.isBinary(data)) return;
 
-    // Zero cost when no extend-ignore-re patterns are configured
     var ignored_spans: std.ArrayList(nfa.Span) = .empty;
     defer ignored_spans.deinit(alloc);
     if (options.ignore_re.len > 0) {
@@ -170,7 +163,6 @@ pub fn checkBuffer(
             continue;
         }
 
-        // Check identifier-level regex ignores if configured
         if (options.ignore_ident_re.len > 0) {
             var skip_ident = false;
             for (options.ignore_ident_re) |*re| {
@@ -182,7 +174,6 @@ pub fn checkBuffer(
             if (skip_ident) continue;
         }
 
-        // Check identifier-level override before splitting
         if (options.extend_identifiers) |ext_ids| {
             if (ext_ids.get(ident.slice)) |replacement| {
                 if (!std.mem.eql(u8, replacement, ident.slice)) {
@@ -203,7 +194,6 @@ pub fn checkBuffer(
 
         var word_it = scanner.WordSplitter.init(ident);
         while (word_it.next()) |word| {
-            // Skip single-byte tokens and pure numeric runs
             if (word.slice.len < 2) continue;
             const first = word.slice[0];
             if (first >= '0' and first <= '9') continue;
@@ -249,18 +239,15 @@ test "checkBuffer finds typos with accurate line and byte_offset" {
 
     try std.testing.expectEqual(@as(usize, 3), matches.items.len);
 
-    // Line 2: camelCaseTeh -> Teh at byte_offset 15
     try std.testing.expectEqual(@as(usize, 2), matches.items[0].line_num);
     try std.testing.expectEqual(@as(usize, 15), matches.items[0].byte_offset);
     try std.testing.expectEqualStrings("Teh", matches.items[0].typo);
     try std.testing.expectEqual(dict.Case.title, matches.items[0].word_case);
 
-    // Line 3: HTTPServerTeh -> Teh at byte_offset 16
     try std.testing.expectEqual(@as(usize, 3), matches.items[1].line_num);
     try std.testing.expectEqual(@as(usize, 16), matches.items[1].byte_offset);
     try std.testing.expectEqualStrings("Teh", matches.items[1].typo);
 
-    // Line 5: SCREAMING_TEH -> TEH at byte_offset 16
     try std.testing.expectEqual(@as(usize, 5), matches.items[2].line_num);
     try std.testing.expectEqual(@as(usize, 16), matches.items[2].byte_offset);
     try std.testing.expectEqualStrings("TEH", matches.items[2].typo);

@@ -1,10 +1,9 @@
-//! Fast hierarchical .gitignore / .ignore / .zyposignore matcher.
-//! Pre-classifies rules into O(1) exact-name, suffix/extension, or iterative glob matchers.
 const std = @import("std");
 
 pub const RuleKind = enum {
     exact_name,
-    extension, // pattern like "*.foo" matching basename suffix
+    /// Pattern like `*.foo`, stored without the leading `*` (e.g. `.foo`).
+    extension,
     glob,
 };
 
@@ -18,18 +17,15 @@ pub const Rule = struct {
 
 pub const IgnoreScope = struct {
     parent: ?*const IgnoreScope = null,
-    /// Relative directory prefix where this scope's ignore file lives ("" for root).
     base_rel: []const u8 = "",
     rules: []const Rule = &.{},
 
-    /// Parse a .gitignore / .ignore file into a slice of Rules (allocated in `alloc`).
     pub fn parseRules(alloc: std.mem.Allocator, content: []const u8) ![]Rule {
         var list: std.ArrayList(Rule) = .empty;
         var line_it = std.mem.splitScalar(u8, content, '\n');
 
         while (line_it.next()) |raw_line| {
             var line = std.mem.trimEnd(u8, raw_line, "\r");
-            // Trim unescaped trailing spaces
             while (line.len > 0 and line[line.len - 1] == ' ') {
                 if (line.len >= 2 and line[line.len - 2] == '\\') break;
                 line = line[0 .. line.len - 1];
@@ -70,7 +66,7 @@ pub const IgnoreScope = struct {
                 .glob;
 
             const stored_pat = if (kind == .extension)
-                try alloc.dupe(u8, line[1..]) // store ".ext" suffix directly
+                try alloc.dupe(u8, line[1..])
             else
                 try alloc.dupe(u8, line);
 
@@ -86,11 +82,8 @@ pub const IgnoreScope = struct {
         return list.items;
     }
 
-    /// Evaluate whether `rel_path` (relative to walk root, `/` separated) with `basename`
-    /// is ignored. Walks from outermost (root) to innermost (local) so deeper rules and
-    /// later rules override earlier ones (exact gitignore semantics).
+    /// Evaluates outer-to-inner so deeper/later rules override earlier ones (gitignore semantics).
     pub fn isIgnored(self: *const IgnoreScope, rel_path: []const u8, basename: []const u8, is_dir: bool) bool {
-        // Collect chain up to 64 levels deep on stack
         var chain: [64]*const IgnoreScope = undefined;
         var depth: usize = 0;
         var cur: ?*const IgnoreScope = self;
@@ -106,7 +99,6 @@ pub const IgnoreScope = struct {
         while (idx > 0) {
             idx -= 1;
             const scope = chain[idx];
-            // Compute path relative to this scope's base_rel
             const scope_rel: []const u8 = if (scope.base_rel.len == 0)
                 rel_path
             else if (std.mem.startsWith(u8, rel_path, scope.base_rel) and
@@ -142,7 +134,6 @@ fn hasWildcard(s: []const u8) bool {
     return false;
 }
 
-/// Fast glob matcher supporting `*` (non-`/`), `**` (any path), `?` (non-`/`), and `[...]`.
 pub fn globMatch(pattern: []const u8, text: []const u8) bool {
     return globMatchInner(pattern, text);
 }
@@ -154,13 +145,10 @@ fn globMatchInner(pat: []const u8, txt: []const u8) bool {
     while (pi < pat.len) {
         const pc = pat[pi];
         if (pc == '*') {
-            // Check for `**`
             if (pi + 1 < pat.len and pat[pi + 1] == '*') {
                 pi += 2;
-                // Optional `/` after `**`
                 if (pi < pat.len and pat[pi] == '/') {
                     pi += 1;
-                    // `**/` can match zero or more directories
                     if (globMatchInner(pat[pi..], txt[ti..])) return true;
                     while (ti < txt.len) : (ti += 1) {
                         if (txt[ti] == '/') {
@@ -169,7 +157,6 @@ fn globMatchInner(pat: []const u8, txt: []const u8) bool {
                     }
                     return false;
                 } else {
-                    // `**` at end matches everything
                     if (pi == pat.len) return true;
                     while (ti <= txt.len) : (ti += 1) {
                         if (globMatchInner(pat[pi..], txt[ti..])) return true;
@@ -178,7 +165,6 @@ fn globMatchInner(pat: []const u8, txt: []const u8) bool {
                 }
             }
 
-            // Single `*`: matches any run of non-`/` chars
             pi += 1;
             var k = ti;
             while (true) {
@@ -234,10 +220,7 @@ fn globMatchInner(pat: []const u8, txt: []const u8) bool {
     return ti == txt.len;
 }
 
-/// Fast built-in skip check for known non-text binary / lockfile names & extensions,
-/// avoiding unnecessary open() syscalls.
 pub fn isDefaultSkippedFile(basename: []const u8) bool {
-    // Lockfiles (matching typos default behavior)
     if (std.mem.eql(u8, basename, "Cargo.lock") or
         std.mem.eql(u8, basename, "package-lock.json") or
         std.mem.eql(u8, basename, "yarn.lock") or

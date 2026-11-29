@@ -171,14 +171,12 @@ pub fn main(init: std.process.Init) !u8 {
         }
     }
 
-    // Load zypos.json / .zypos.json (or explicit --config)
     var cfg = zypos.config.Config.load(arena, io, config_path) catch |err| {
         try stderr.print("error: failed to load config: {s}\n", .{@errorName(err)});
         try stderr.flush();
         return @intFromEnum(zypos.ExitCode.err);
     };
 
-    // Apply CLI overrides on top of config
     if (cli_locale) |l| cfg.locale = l;
     if (cli_hidden) |h| cfg.ignore_hidden = !h;
     if (cli_binary) |b| cfg.binary = b;
@@ -216,7 +214,6 @@ pub fn main(init: std.process.Init) !u8 {
         .extra_exclude = cfg.exclude_rules,
     };
 
-    // Split stdin `-` from filesystem paths
     var has_stdin = false;
     var fs_paths: std.ArrayList([]const u8) = .empty;
     for (paths.items) |p| {

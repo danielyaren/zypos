@@ -1,7 +1,4 @@
-//! Pure-Zig linear-time Thompson NFA regex engine (zero C dependencies, ReDoS-safe).
-//! Supports literals, `.`, `^`, `$`, character classes `[a-z]`/`[^...]`, shorthands
-//! (`\d`, `\w`, `\s`, etc.), quantifiers (`*`, `+`, `?`, `{n,m}`), groups `(...)`/`(?:...)`,
-//! alternation `|`, and `(?i)` case-insensitive flag.
+//! Linear-time Thompson NFA regex engine (max 512 NFA states).
 const std = @import("std");
 
 pub const Span = struct {
@@ -60,10 +57,10 @@ const CharClass = struct {
 
 const Inst = union(enum) {
     char: struct { b: u8, ci: bool },
-    any: void, // `.` (any byte except '\n')
-    class: usize, // index into Regex.classes
-    anchor_start: void, // `^`
-    anchor_end: void, // `$`
+    any: void,
+    class: usize,
+    anchor_start: void,
+    anchor_end: void,
     split: struct { x: u32, y: u32 },
     jmp: u32,
     match: void,
@@ -99,7 +96,6 @@ pub const Regex = struct {
         if (p.pos != p.src.len) return error.InvalidPattern;
         try p.insts.append(alloc, .match);
 
-        // Extract optional leading literal prefix for fast SIMD/memchr prefiltering
         var prefix: std.ArrayList(u8) = .empty;
         errdefer prefix.deinit(alloc);
         var prefix_ci = false;
@@ -125,24 +121,20 @@ pub const Regex = struct {
         };
     }
 
-    /// Returns true if the regex matches anywhere in `text`.
     pub fn isMatch(self: *const Regex, text: []const u8) bool {
         return self.findFrom(text, 0) != null;
     }
 
-    /// Find the first non-overlapping match starting at or after `start_pos`.
     pub fn findFrom(self: *const Regex, text: []const u8, start_pos: usize) ?Span {
         const n_states = self.insts.len;
         if (n_states == 0) return null;
 
-        // Fast literal prefix skip when available
         var pos = start_pos;
         if (self.literal_prefix.len > 0 and !self.prefix_ci) {
             const idx = std.mem.indexOfPos(u8, text, pos, self.literal_prefix) orelse return null;
             pos = idx;
         }
 
-        // Stack-allocated bitsets for up to 512 NFA states (covers >99.9% of patterns)
         if (n_states <= 512) {
             while (pos <= text.len) {
                 if (self.literal_prefix.len > 0 and !self.prefix_ci) {
@@ -160,7 +152,6 @@ pub const Regex = struct {
         return null;
     }
 
-    /// Find all non-overlapping matches in `text` and append their byte spans to `out`.
     pub fn findAll(self: *const Regex, alloc: std.mem.Allocator, text: []const u8, out: *std.ArrayList(Span)) !void {
         var pos: usize = 0;
         while (pos <= text.len) {
@@ -183,7 +174,6 @@ pub const Regex = struct {
         var i = start_pos;
 
         while (curr_len > 0) {
-            // Check if any current state is `.match`
             for (curr_list[0..curr_len]) |pc| {
                 if (self.insts[pc] == .match) {
                     best_end = i;
@@ -212,7 +202,6 @@ pub const Regex = struct {
             i += 1;
         }
 
-        // Check final states at end of input
         for (curr_list[0..curr_len]) |pc| {
             if (self.insts[pc] == .match) {
                 best_end = i;
@@ -298,17 +287,15 @@ const Parser = struct {
 
         while (self.pos < self.src.len and self.src[self.pos] == '|') {
             self.pos += 1;
-            // Insert split at `start`, jmp at end of LHS, then RHS
             const lhs_len = self.insts.items.len - start;
             try self.insts.insert(self.alloc, start, .{ .split = .{
                 .x = @intCast(start + 1),
-                .y = 0, // patched below
+                .y = 0,
             } });
-            // Shift internal jump targets inside LHS by +1
             shiftTargets(self.insts.items[start + 1 .. start + 1 + lhs_len], @intCast(start), 1);
 
             const jmp_idx = self.insts.items.len;
-            try self.insts.append(self.alloc, .{ .jmp = 0 }); // patched below
+            try self.insts.append(self.alloc, .{ .jmp = 0 });
             const rhs_start: u32 = @intCast(self.insts.items.len);
             self.insts.items[start].split.y = rhs_start;
 
@@ -367,10 +354,8 @@ const Parser = struct {
             '{' => {
                 if (self.tryParseBraceRepeat()) |bounds| {
                     const lazy = self.consumeLazy();
-                    // Snapshot atom instructions
                     const atom_copy = try self.alloc.dupe(Inst, self.insts.items[atom_start..atom_end]);
                     defer self.alloc.free(atom_copy);
-                    // Rewind and emit `min` required copies + optional copies
                     self.insts.items.len = atom_start;
                     for (0..bounds.min) |_| {
                         try self.emitShiftedCopy(atom_copy, @intCast(atom_start));
@@ -387,7 +372,6 @@ const Parser = struct {
                             };
                         }
                     } else {
-                        // `{min,}`: append `*` loop of atom
                         const loop_start: u32 = @intCast(self.insts.items.len);
                         try self.insts.append(self.alloc, .{ .split = .{ .x = 0, .y = 0 } });
                         try self.emitShiftedCopy(atom_copy, @intCast(atom_start));
@@ -433,7 +417,7 @@ const Parser = struct {
 
     fn tryParseBraceRepeat(self: *Parser) ?BraceBounds {
         const saved = self.pos;
-        self.pos += 1; // skip '{'
+        self.pos += 1;
         const min = self.parseUint() orelse {
             self.pos = saved;
             return null;
@@ -530,7 +514,7 @@ const Parser = struct {
     }
 
     fn parseEscape(self: *Parser) CompileError!void {
-        self.pos += 1; // skip '\'
+        self.pos += 1;
         if (self.pos >= self.src.len) return error.InvalidPattern;
         const c = self.src[self.pos];
         self.pos += 1;
@@ -572,7 +556,7 @@ const Parser = struct {
     }
 
     fn parseCharClass(self: *Parser) CompileError!void {
-        self.pos += 1; // skip '['
+        self.pos += 1;
         var cls = CharClass{};
         var invert = false;
         if (self.pos < self.src.len and self.src[self.pos] == '^') {

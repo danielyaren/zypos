@@ -1,4 +1,3 @@
-//! Unambiguous auto-fix writer (`-w`/`--write-changes`) and unified diff generator (`--diff`).
 const std = @import("std");
 const Io = std.Io;
 const dict = @import("../dict/lookup.zig");
@@ -10,8 +9,7 @@ pub const FixResult = struct {
     num_skipped_ambiguous: usize,
 };
 
-/// Apply all unambiguous content fixes (corrections.count == 1) in a single O(N) pass.
-/// Caller owns `result.fixed`.
+/// Caller owns `result.fixed`. Only applies unambiguous content fixes (`line_num > 0`, `count == 1`).
 pub fn applyFixes(
     alloc: std.mem.Allocator,
     original: []const u8,
@@ -26,7 +24,6 @@ pub fn applyFixes(
     var case_buf: [128]u8 = undefined;
 
     for (matches) |m| {
-        // Skip filename matches (line_num == 0)
         if (m.line_num == 0) continue;
 
         const single_corr = m.corrections.single() orelse {
@@ -51,13 +48,11 @@ pub fn applyFixes(
     };
 }
 
-/// Write a unified diff for all unambiguous content fixes in `matches`.
 pub fn writeUnifiedDiff(
     writer: *Io.Writer,
     path: []const u8,
     matches: []const checker.TypoMatch,
 ) Io.Writer.Error!void {
-    // Check if there is at least one unambiguous content fix
     var has_fix = false;
     for (matches) |m| {
         if (m.line_num > 0 and m.corrections.single() != null) {
@@ -78,7 +73,6 @@ pub fn writeUnifiedDiff(
             continue;
         }
 
-        // Group all unambiguous fixes on the same line
         const line_num = first.line_num;
         const line_text = first.line_text;
         var j = i + 1;

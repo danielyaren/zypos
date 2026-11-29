@@ -1,5 +1,3 @@
-//! Fast d_type-aware directory walker and lock-free batched multi-threaded file checker.
-//! Uses reusable thread-local read/output buffers for zero per-file heap allocations.
 const std = @import("std");
 const Io = std.Io;
 const ignore = @import("ignore.zig");
@@ -28,7 +26,6 @@ pub const RunOptions = struct {
     threads: usize = 0,
 };
 
-/// Collect all non-ignored file paths under `root_paths` using d_type-aware traversal.
 pub fn collectFiles(
     alloc: std.mem.Allocator,
     io: Io,
@@ -109,9 +106,7 @@ fn walkDir(
         const name = entry.name;
         if (name.len == 0) continue;
 
-        // Always skip .git directory
         if (std.mem.eql(u8, name, ".git")) continue;
-        // Skip hidden files/directories unless --hidden
         if (!opts.hidden and name[0] == '.') continue;
 
         const is_dir = entry.kind == .directory;
@@ -144,7 +139,6 @@ fn walkDir(
     }
 }
 
-/// Read an entire file into a reusable buffer without stat() or per-file heap allocations.
 fn readFileIntoReuseBuf(
     io: Io,
     path: []const u8,
@@ -195,7 +189,6 @@ const SharedWork = struct {
 const batch_size: usize = 4;
 
 fn workerMain(shared: *SharedWork, worker_id: usize) void {
-    // Each worker gets its own scratch buffers (zero cross-thread contention)
     var read_buf: std.ArrayList(u8) = .empty;
     defer read_buf.deinit(shared.gpa);
     read_buf.ensureTotalCapacity(shared.gpa, 256 * 1024) catch {};
@@ -289,8 +282,6 @@ fn workerMain(shared: *SharedWork, worker_id: usize) void {
     };
 }
 
-/// Check all files in parallel across `run_opts.threads` (0 = auto CPU count).
-/// Writes formatted output to `stdout` and returns total typos found.
 pub fn runParallelCheck(
     gpa: std.mem.Allocator,
     io: Io,
@@ -336,7 +327,6 @@ pub fn runParallelCheck(
             spawned += 1;
         }
 
-        // Main thread participates as worker 0
         workerMain(&shared, 0);
 
         for (handles[0..spawned]) |t| {

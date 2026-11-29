@@ -1,4 +1,3 @@
-//! JSON configuration loader & discovery (`zypos.json` / `.zypos.json`) using `std.json`.
 const std = @import("std");
 const Io = std.Io;
 const dict = @import("../dict/lookup.zig");
@@ -6,12 +5,10 @@ const ignore = @import("../fs/ignore.zig");
 const nfa = @import("../regex/nfa.zig");
 
 pub const Config = struct {
-    // [files]
     ignore_hidden: bool = true,
     exclude_patterns: std.ArrayList([]const u8) = .empty,
     exclude_rules: []const ignore.Rule = &.{},
 
-    // [default]
     binary: bool = false,
     check_filename: bool = true,
     check_file: bool = true,
@@ -33,8 +30,6 @@ pub const Config = struct {
         };
     }
 
-    /// Discover and load `zypos.json` or `.zypos.json` starting from `start_dir`
-    /// and walking up parent directories (or load `explicit_path` if provided).
     pub fn load(
         alloc: std.mem.Allocator,
         io: Io,
@@ -50,7 +45,6 @@ pub const Config = struct {
             return cfg;
         }
 
-        // Walk up from current directory (up to 16 parent levels)
         const candidates = [_][]const u8{ "zypos.json", ".zypos.json" };
         var prefix: std.ArrayList(u8) = .empty;
         for (0..16) |depth| {
@@ -174,7 +168,6 @@ pub const Config = struct {
         }
     }
 
-    /// Dump effective configuration as formatted JSON (`--dump-config`).
     pub fn dumpJson(self: *const Config, writer: *Io.Writer) Io.Writer.Error!void {
         const locale_str = switch (self.locale) {
             .en => "en",

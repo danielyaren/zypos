@@ -1,5 +1,3 @@
-//! Ultra-fast runtime dictionary lookup over 16-byte-aligned embedded SwissTables.
-//! Zero startup deserialization, zero per-lookup heap allocations, SIMD group probing.
 const std = @import("std");
 const format = @import("dict_format");
 
@@ -9,11 +7,10 @@ const embedded_dict_bytes align(16) = @embedFile("dict_bin").*;
 const embedded_vars_bytes align(16) = @embedFile("vars_bin").*;
 
 pub const Corrections = struct {
-    /// NUL-separated UTF-8 correction strings (single correction has no NUL).
+    /// NUL-separated UTF-8 corrections (single correction has no NUL).
     packed_values: []const u8,
     count: u8,
 
-    /// Fast path for the ~95% unambiguous single-correction case.
     pub inline fn single(self: Corrections) ?[]const u8 {
         if (self.count == 1) return self.packed_values;
         return null;
@@ -63,9 +60,6 @@ pub const Table = struct {
         };
     }
 
-    /// Look up an already-lowercased UTF-8 word.
-    /// Hot path: 1 length check + 1 fast hash + 1 L1 blocked Bloom load rejects ~90.5% of misses
-    /// before ever touching the L2 SwissTable control array.
     pub inline fn getLower(self: Table, lower_word: []const u8) ?Corrections {
         if (lower_word.len < self.min_key_len or lower_word.len > self.max_key_len) {
             return null;
@@ -73,7 +67,6 @@ pub const Table = struct {
 
         const h = format.hashWord(lower_word);
 
-        // L1 blocked Bloom filter (1 single 64-bit load)
         if (self.bloom) |b| {
             const bmask = format.bloomMask(h);
             if ((b[format.bloomBucket(h, self.bloom_mask)] & bmask) != bmask) {
@@ -148,7 +141,6 @@ pub const Case = enum {
     }
 };
 
-/// Format a lowercase correction string into `out_buf` matching `word_case`.
 pub fn applyCase(correction: []const u8, word_case: Case, out_buf: []u8) []const u8 {
     if (word_case == .lower or word_case == .mixed or correction.len > out_buf.len) {
         return correction;
@@ -172,7 +164,6 @@ pub fn applyCase(correction: []const u8, word_case: Case, out_buf: []u8) []const
     }
 }
 
-/// Fast ASCII lowercasing into a stack buffer using SIMD for >= 16 byte words.
 pub inline fn toLowerAsciiBuf(word: []const u8, buf: *[64]u8) ?[]const u8 {
     if (word.len > buf.len) return null;
     const len = word.len;
@@ -228,7 +219,6 @@ pub const Dictionary = struct {
         };
     }
 
-    /// Zero-copy fast path for already-lowercased ASCII words (~75% of all source words).
     pub inline fn lookupLower(self: *const Dictionary, lower: []const u8) ?Corrections {
         if (self.extend_words) |ext| {
             if (ext.get(lower)) |replacement| {
@@ -248,10 +238,7 @@ pub const Dictionary = struct {
         return null;
     }
 
-    /// Look up an ASCII/UTF-8 word (any case).
-    /// Returns null if the word is valid (or explicitly allowed).
     pub inline fn lookup(self: *const Dictionary, word: []const u8) ?Corrections {
-        // Check exact user override first if configured
         if (self.extend_words) |ext| {
             if (ext.get(word)) |replacement| {
                 if (std.mem.eql(u8, replacement, word)) return null;
@@ -270,15 +257,12 @@ test "builtin dictionary loads and finds known typos" {
     const dict = Dictionary.initBuiltin(.en);
     try std.testing.expect(dict.main_table.num_entries > 90_000);
 
-    // Common typo
     const teh = dict.lookup("teh") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("the", teh.single().?);
 
-    // Case-insensitive lookup
     const teh_upper = dict.lookup("TEH") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("the", teh_upper.single().?);
 
-    // Multi-correction typo
     const aache = dict.lookup("aache") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u8, 2), aache.count);
     var it = aache.iterator();
@@ -286,7 +270,6 @@ test "builtin dictionary loads and finds known typos" {
     try std.testing.expectEqualStrings("cache", it.next().?);
     try std.testing.expect(it.next() == null);
 
-    // Valid words should return null
     try std.testing.expect(dict.lookup("the") == null);
     try std.testing.expect(dict.lookup("function") == null);
     try std.testing.expect(dict.lookup("color") == null);
@@ -297,12 +280,10 @@ test "locale dialect lookups (en-us and en-gb)" {
     const us = Dictionary.initBuiltin(.en_us);
     const gb = Dictionary.initBuiltin(.en_gb);
 
-    // en-us corrects colour -> color, allows color
     try std.testing.expect(us.lookup("color") == null);
     const colour_us = us.lookup("colour") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("color", colour_us.single().?);
 
-    // en-gb corrects color -> colour, allows colour
     try std.testing.expect(gb.lookup("colour") == null);
     const color_gb = gb.lookup("color") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("colour", color_gb.single().?);

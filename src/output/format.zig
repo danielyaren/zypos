@@ -1,4 +1,3 @@
-//! Output formatters matching crate-ci/typos (`long`, `brief`, `json`, `silent`).
 const std = @import("std");
 const Io = std.Io;
 const dict = @import("../dict/lookup.zig");
@@ -114,7 +113,6 @@ fn writeLong(writer: *Io.Writer, path: []const u8, m: checker.TypoMatch) Io.Writ
     }
     try writer.print("\n  --> {s}:{d}:{d}\n", .{ path, m.line_num, m.byte_offset + 1 });
 
-    // Compute line number width for gutter alignment
     var num_buf: [24]u8 = undefined;
     const num_str = std.fmt.bufPrint(&num_buf, "{d}", .{m.line_num}) catch "0";
     const pad = num_str.len;

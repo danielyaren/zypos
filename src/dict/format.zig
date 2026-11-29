@@ -94,7 +94,6 @@ inline fn readU64(p: [*]const u8) u64 {
     return std.mem.readInt(u64, p[0..8], .little);
 }
 
-/// Ultra-fast 64-bit hash specialized for short source-code words (2..16 bytes in 2-4 cycles).
 pub inline fn hashWord(word: []const u8) u64 {
     const len = word.len;
     const ptr = word.ptr;
@@ -132,24 +131,21 @@ pub inline fn hashWord(word: []const u8) u64 {
     return h;
 }
 
-/// Single-word blocked Bloom filter bitmask (2 bits inside one u64 cache word).
 pub inline fn bloomMask(h: u64) u64 {
     const b1: u6 = @truncate(h >> 24);
     const b2: u6 = @truncate(h >> 30);
     return (@as(u64, 1) << b1) | (@as(u64, 1) << b2);
 }
 
-/// Bucket index in the blocked Bloom filter (`bloom_words` is power of 2).
 pub inline fn bloomBucket(h: u64, bloom_mask: usize) usize {
     return @as(usize, @intCast((h >> 36) & bloom_mask));
 }
 
-/// 7-bit SwissTable tag with high bit set (0x80..0xFF), never colliding with empty_ctrl (0x00).
+/// High bit set (0x80..0xFF) so occupied slots never collide with `empty_ctrl` (0x00).
 pub inline fn h2Tag(h: u64) u8 {
     return @as(u8, @truncate(h & 0x7f)) | 0x80;
 }
 
-/// Group-aligned starting slot index for a hash.
 pub inline fn h1Group(h: u64, num_groups: usize) usize {
     return @as(usize, @intCast((h >> 7) & (num_groups - 1)));
 }
