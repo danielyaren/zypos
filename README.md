@@ -42,9 +42,9 @@ Measured with `hyperfine` on macOS (Apple M1, 8 cores), comparing `typos-cli 1.5
 
 | Repository | Files (typos / zypos) | `typos` mean (RSS) | `zypos` mean (RSS) | Speedup |
 |---|---:|---:|---:|---:|
-| [`BurntSushi/ripgrep`](https://github.com/BurntSushi/ripgrep) (`3e85c6c`) | 207 / 212 | 46.7 ms (21.3 MiB) | 7.6 ms (4.4 MiB) | 6.1x |
-| [`ruby/ruby`](https://github.com/ruby/ruby) (`962e77fa11`) | 11,784 / 11,794 | 652.1 ms (31.4 MiB) | 153.1 ms (25.9 MiB) | 4.3x |
-| [`dotnet/dotnet`](https://github.com/dotnet/dotnet) (`7cce16d4322`) | 57,874 / 57,902 | 50.93 s (114.2 MiB) | 1.92 s (564.5 MiB) | 26.5x |
+| [`BurntSushi/ripgrep`](https://github.com/BurntSushi/ripgrep) (`3e85c6c`) | 207 / 212 | 43.1 ms (21.2 MiB) | 6.9 ms (4.4 MiB) | 6.2x |
+| [`ruby/ruby`](https://github.com/ruby/ruby) (`962e77fa11`) | 11,784 / 11,794 | 673.7 ms (31.4 MiB) | 150.5 ms (25.1 MiB) | 4.5x |
+| [`dotnet/dotnet`](https://github.com/dotnet/dotnet) (`7cce16d4322`) | 57,874 / 57,902 | 50.93 s (114.2 MiB) | 2.13 s (107.0 MiB) | 23.9x |
 
 Dictionary lookup microbenchmark (`zig build bench-dict -Doptimize=ReleaseFast`, 50M lookups across 95,924 entries): `2.90 ns/lookup` (`344.4M lookups/sec`).
 

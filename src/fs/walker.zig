@@ -254,6 +254,30 @@ fn readFileIntoReuseBuf(
     return readFileFromDirIntoReuseBuf(io, Io.Dir.cwd(), path, gpa, buf);
 }
 
+const stream_flush_threshold: usize = 64 * 1024;
+const max_retained_read_buf: usize = 4 * 1024 * 1024;
+const max_retained_matches: usize = 4096;
+
+const OutputSink = struct {
+    stdout: *Io.Writer,
+    mutex: *Io.Mutex,
+    io: Io,
+
+    fn flush(self: OutputSink, buf: *std.ArrayList(u8)) void {
+        if (buf.items.len == 0) return;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.stdout.writeAll(buf.items) catch {};
+        buf.clearRetainingCapacity();
+    }
+
+    fn maybeFlush(self: OutputSink, buf: *std.ArrayList(u8)) void {
+        if (buf.items.len >= stream_flush_threshold) {
+            self.flush(buf);
+        }
+    }
+};
+
 fn emitOrApplyMatches(
     gpa: std.mem.Allocator,
     io: Io,
@@ -265,6 +289,7 @@ fn emitOrApplyMatches(
     opts: RunOptions,
     fmt_scratch: *[8192]u8,
     out_buf: *std.ArrayList(u8),
+    sink: ?OutputSink,
     local_typos: *usize,
 ) void {
     if (matches.len == 0) return;
@@ -283,6 +308,7 @@ fn emitOrApplyMatches(
                             var w: Io.Writer = .fixed(fmt_scratch);
                             output.writeMatch(&w, opts.fmt, display_path, m) catch continue;
                             out_buf.appendSlice(gpa, w.buffered()) catch {};
+                            if (sink) |s| s.maybeFlush(out_buf);
                         }
                     }
                 }
@@ -293,6 +319,7 @@ fn emitOrApplyMatches(
         var w: Io.Writer = .fixed(fmt_scratch);
         if (fixer.writeUnifiedDiff(&w, display_path, matches)) |_| {
             out_buf.appendSlice(gpa, w.buffered()) catch {};
+            if (sink) |s| s.maybeFlush(out_buf);
         } else |_| {}
     } else {
         local_typos.* += matches.len;
@@ -301,6 +328,7 @@ fn emitOrApplyMatches(
                 var w: Io.Writer = .fixed(fmt_scratch);
                 output.writeMatch(&w, opts.fmt, display_path, m) catch continue;
                 out_buf.appendSlice(gpa, w.buffered()) catch {};
+                if (sink) |s| s.maybeFlush(out_buf);
             }
         }
     }
@@ -395,7 +423,6 @@ fn checkLargeFileParallel(
 }
 
 const WorkerResult = struct {
-    output_buf: std.ArrayList(u8) = .empty,
     typo_count: usize = 0,
 };
 
@@ -426,6 +453,8 @@ const WalkShared = struct {
     walk_opts: WalkOptions,
     run_opts: RunOptions,
     num_threads: usize,
+    stdout: *Io.Writer,
+    stdout_mutex: Io.Mutex = .init,
     mutex: Io.Mutex = .init,
     cond: Io.Condition = .init,
     tasks: std.ArrayList(WalkTask) = .empty,
@@ -507,6 +536,7 @@ fn checkFileInDir(
     matches: *std.ArrayList(checker.TypoMatch),
     fmt_scratch: *[8192]u8,
     out_buf: *std.ArrayList(u8),
+    sink: OutputSink,
     local_typos: *usize,
     path_fallback_alloc: std.mem.Allocator,
 ) void {
@@ -551,8 +581,12 @@ fn checkFileInDir(
         shared.run_opts,
         fmt_scratch,
         out_buf,
+        sink,
         local_typos,
     );
+
+    if (read_buf.capacity > max_retained_read_buf) read_buf.clearAndFree(shared.gpa);
+    if (matches.capacity > max_retained_matches) matches.clearAndFree(shared.gpa);
 }
 
 fn walkWorkerMain(shared: *WalkShared, worker_id: usize) void {
@@ -577,6 +611,12 @@ fn walkWorkerMain(shared: *WalkShared, worker_id: usize) void {
     defer local_files.deinit(shared.gpa);
 
     var out_buf: std.ArrayList(u8) = .empty;
+    defer out_buf.deinit(shared.gpa);
+    const sink = OutputSink{
+        .stdout = shared.stdout,
+        .mutex = &shared.stdout_mutex,
+        .io = shared.io,
+    };
     var local_typos: usize = 0;
     var fmt_scratch: [8192]u8 = undefined;
 
@@ -599,6 +639,7 @@ fn walkWorkerMain(shared: *WalkShared, worker_id: usize) void {
                         &matches,
                         &fmt_scratch,
                         &out_buf,
+                        sink,
                         &local_typos,
                         worker_alloc,
                     );
@@ -748,6 +789,7 @@ fn walkWorkerMain(shared: *WalkShared, worker_id: usize) void {
                         &matches,
                         &fmt_scratch,
                         &out_buf,
+                        sink,
                         &local_typos,
                         worker_alloc,
                     );
@@ -758,8 +800,8 @@ fn walkWorkerMain(shared: *WalkShared, worker_id: usize) void {
         }
     }
 
+    sink.flush(&out_buf);
     shared.results[worker_id] = .{
-        .output_buf = out_buf,
         .typo_count = local_typos,
     };
 }
@@ -824,6 +866,13 @@ pub fn runParallelWalkCheck(
 
     var total_typos: usize = 0;
 
+    var stdout_mutex: Io.Mutex = .init;
+    const sink = OutputSink{
+        .stdout = stdout,
+        .mutex = &stdout_mutex,
+        .io = io,
+    };
+
     // Handle explicit file paths (supports large-file chunk parallelism)
     if (explicit_files.items.len > 0) {
         var read_buf: std.ArrayList(u8) = .empty;
@@ -861,21 +910,19 @@ pub fn runParallelWalkCheck(
                 run_opts,
                 &fmt_scratch,
                 &out_buf,
+                sink,
                 &total_typos,
             );
+            if (read_buf.capacity > max_retained_read_buf) read_buf.clearAndFree(gpa);
+            if (matches.capacity > max_retained_matches) matches.clearAndFree(gpa);
         }
-        if (out_buf.items.len > 0) {
-            try stdout.writeAll(out_buf.items);
-        }
+        sink.flush(&out_buf);
     }
 
     if (root_dirs.items.len == 0) return total_typos;
 
     const results = try gpa.alloc(WorkerResult, num_threads);
-    defer {
-        for (results) |*r| r.output_buf.deinit(gpa);
-        gpa.free(results);
-    }
+    defer gpa.free(results);
     for (results) |*r| r.* = .{};
 
     const worker_arenas = try gpa.alloc(std.heap.ArenaAllocator, num_threads);
@@ -892,6 +939,7 @@ pub fn runParallelWalkCheck(
         .walk_opts = walk_opts,
         .run_opts = run_opts,
         .num_threads = num_threads,
+        .stdout = stdout,
         .results = results,
         .worker_arenas = worker_arenas,
     };
@@ -933,9 +981,6 @@ pub fn runParallelWalkCheck(
 
     for (results) |r| {
         total_typos += r.typo_count;
-        if (r.output_buf.items.len > 0) {
-            try stdout.writeAll(r.output_buf.items);
-        }
     }
     return total_typos;
 }
@@ -948,6 +993,8 @@ const SharedWork = struct {
     dictionary: *const dict.Dictionary,
     run_opts: RunOptions,
     next_idx: std.atomic.Value(usize),
+    stdout: *Io.Writer,
+    stdout_mutex: Io.Mutex = .init,
     results: []WorkerResult,
     gpa: std.mem.Allocator,
 };
@@ -961,6 +1008,12 @@ fn workerMain(shared: *SharedWork, worker_id: usize) void {
     defer matches.deinit(shared.gpa);
 
     var out_buf: std.ArrayList(u8) = .empty;
+    defer out_buf.deinit(shared.gpa);
+    const sink = OutputSink{
+        .stdout = shared.stdout,
+        .mutex = &shared.stdout_mutex,
+        .io = shared.io,
+    };
     var local_typos: usize = 0;
 
     var fmt_scratch: [8192]u8 = undefined;
@@ -1010,13 +1063,16 @@ fn workerMain(shared: *SharedWork, worker_id: usize) void {
                 opts,
                 &fmt_scratch,
                 &out_buf,
+                sink,
                 &local_typos,
             );
+            if (read_buf.capacity > max_retained_read_buf) read_buf.clearAndFree(shared.gpa);
+            if (matches.capacity > max_retained_matches) matches.clearAndFree(shared.gpa);
         }
     }
 
+    sink.flush(&out_buf);
     shared.results[worker_id] = .{
-        .output_buf = out_buf,
         .typo_count = local_typos,
     };
 }
@@ -1038,10 +1094,7 @@ pub fn runParallelCheck(
     if (num_threads > max_useful) num_threads = max_useful;
 
     const results = try gpa.alloc(WorkerResult, num_threads);
-    defer {
-        for (results) |*r| r.output_buf.deinit(gpa);
-        gpa.free(results);
-    }
+    defer gpa.free(results);
     for (results) |*r| r.* = .{};
 
     var shared = SharedWork{
@@ -1050,6 +1103,7 @@ pub fn runParallelCheck(
         .dictionary = dictionary,
         .run_opts = run_opts,
         .next_idx = .init(0),
+        .stdout = stdout,
         .results = results,
         .gpa = gpa,
     };
@@ -1076,9 +1130,6 @@ pub fn runParallelCheck(
     var total_typos: usize = 0;
     for (results) |r| {
         total_typos += r.typo_count;
-        if (r.output_buf.items.len > 0) {
-            try stdout.writeAll(r.output_buf.items);
-        }
     }
     return total_typos;
 }
